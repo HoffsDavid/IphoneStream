@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fonte de teste</title>
+  <style>
+    body { margin: 0; padding: 24px; background: #0e1013; color: #e8eaed; font-family: "Segoe UI", system-ui, sans-serif; }
+    p { color: #8d95a1; max-width: 60ch; line-height: 1.5; }
+    canvas { height: 360px; border: 1px solid #272c34; border-radius: 12px; background: #000; }
+  </style>
+</head>
+<body>
+  <h1>Fonte de teste</h1>
+  <p id="status">Conectando…</p>
+  <p>Esta página simula o iPhone: gera um vídeo de teste (1170×2532, como a tela do iPhone 13) e o envia ao painel em http://localhost:3000. Use apenas neste PC.</p>
+  <canvas id="c" width="1170" height="2532"></canvas>
+
+  <script>
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+
+    function draw(t) {
+      const w = canvas.width, h = canvas.height;
+      ctx.fillStyle = "#14181f";
+      ctx.fillRect(0, 0, w, h);
+      for (let i = 0; i < 6; i++) {
+        const x = w / 2 + Math.cos(t / 900 + i) * (w * 0.3);
+        const y = h / 2 + Math.sin(t / 1200 + i * 1.3) * (h * 0.3);
+        ctx.fillStyle = `hsl(${(i * 60 + t / 20) % 360} 70% 55%)`;
+        ctx.beginPath();
+        ctx.arc(x, y, 120, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 120px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(new Date().toLocaleTimeString("pt-BR"), w / 2, 260);
+      ctx.font = "56px sans-serif";
+      ctx.fillText("Fonte de teste", w / 2, 360);
+    }
+    // Relógio em Web Worker: continua a ~30 quadros/s mesmo com esta aba em segundo plano
+    // (requestAnimationFrame e setInterval comuns são pausados/limitados pelo navegador).
+    const ticker = new Worker(URL.createObjectURL(new Blob(
+      ["setInterval(() => postMessage(0), 33)"], { type: "text/javascript" }
+    )));
+    ticker.onmessage = () => draw(performance.now());
+    draw(performance.now());
+
+    const stream = canvas.captureStream(30);
+    let ws = null;
+    let pc = null;
+    let queue = Promise.resolve();
+    let code = "";
+
+    function send(data) {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));
+    }
+
+    async function startOffer() {
+      if (pc) pc.close();
+      pc = new RTCPeerConnection({ iceServers: [] });
+      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+      pc.onicecandidate = (e) => {
+        if (e.candidate) send({ type: "candidate", candidate: e.candidate });
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      send({ type: "offer", offer: pc.localDescription });
+      statusEl.textContent = "Transmitindo para o painel.";
+    }
+
+    async function handleMessage(msg) {
+      if (msg.type === "start") await startOffer();
+      else if (msg.type === "answer" && pc) await pc.setRemoteDescription(msg.answer);
+      else if (msg.type === "candidate" && pc) {
+        try { await pc.addIceCandidate(msg.candidate); } catch (e) { console.warn(e); }
+      } else if (msg.type === "peers" && !msg.viewer) {
+        statusEl.textContent = "Aguardando o painel abrir.";
+      }
+    }
+
+    function connect() {
+      ws = new WebSocket(`ws://${location.host}/?role=source&code=${code}`);
+      ws.onmessage = (e) => {
+        let msg;
+        try { msg = JSON.parse(e.data); } catch { return; }
+        queue = queue.then(() => handleMessage(msg)).catch(console.error);
+      };
+      ws.onclose = (e) => {
+        if (e.code === 4401) { statusEl.textContent = "Código de pareamento incorreto."; return; }
+        if (e.code === 4000) { statusEl.textContent = "Outra fonte assumiu a conexão."; return; }
+        statusEl.textContent = "Desconectado. Tentando de novo…";
+        setTimeout(connect, 2000);
+      };
+    }
+
+    (async () => {
+      try {
+        const info = await (await fetch("/api/info")).json();
+        code = info.code;
+        connect();
+      } catch {
+        statusEl.textContent = "Abra esta página por http://localhost:3000/test-source.html.";
+      }
+    })();
+  </script>
+</body>
+</html>

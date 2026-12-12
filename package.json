@@ -1,0 +1,13 @@
+{
+  "name": "iphone-screen-stream",
+  "version": "0.2.0",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "ws": "^8.23.2"
+  }
+}

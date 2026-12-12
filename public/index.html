@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>iPhone Screen Stream</title>
+  <style>
+    :root {
+      --bg: #0e1013;
+      --panel: #171a1f;
+      --line: #272c34;
+      --text: #e8eaed;
+      --muted: #8d95a1;
+      --ok: #4cc38a;
+      --wait: #e5b84b;
+      --bad: #e5664b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, sans-serif;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 300px;
+    }
+    main {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      min-height: 100vh;
+    }
+    .stage {
+      position: relative;
+      height: calc(100vh - 48px);
+      aspect-ratio: 9 / 19.5;
+      max-width: 100%;
+      background: #000;
+      border: 1px solid var(--line);
+      border-radius: 28px;
+      overflow: hidden;
+    }
+    video, canvas { width: 100%; height: 100%; object-fit: contain; background: #000; display: block; }
+    .stage[data-mode="video"] canvas { display: none; }
+    .stage[data-mode="canvas"] video { display: none; }
+    .empty {
+      position: absolute; inset: 0;
+      display: grid; place-content: center; gap: 8px;
+      padding: 24px; text-align: center; color: var(--muted);
+    }
+    .empty strong { color: var(--text); font-size: 18px; font-weight: 600; }
+    .stage.live .empty { display: none; }
+    aside {
+      background: var(--panel);
+      border-left: 1px solid var(--line);
+      padding: 24px 20px;
+      display: flex; flex-direction: column; gap: 22px;
+    }
+    h1 { font-size: 17px; margin: 0; font-weight: 600; }
+    .state { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--wait); flex: none; }
+    .dot.ok { background: var(--ok); }
+    .dot.bad { background: var(--bad); }
+    dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 14px; }
+    dt { color: var(--muted); }
+    dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+    .block { border-top: 1px solid var(--line); padding-top: 18px; }
+    .block h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 10px; }
+    .code { font-size: 28px; letter-spacing: 4px; font-variant-numeric: tabular-nums; }
+    .small { font-size: 13px; color: var(--muted); line-height: 1.5; margin: 6px 0 0; }
+    button {
+      background: var(--text); color: #0e1013; border: 0; border-radius: 8px;
+      padding: 10px 14px; font: inherit; font-weight: 600; cursor: pointer;
+    }
+    button:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
+    button:disabled { opacity: .4; cursor: default; }
+    @media (max-width: 800px) {
+      body { grid-template-columns: 1fr; }
+      .stage { height: 70vh; }
+      aside { border-left: 0; border-top: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="stage" id="stage" data-mode="video">
+      <video id="screen" autoplay muted playsinline></video>
+      <canvas id="frames" width="1170" height="2532"></canvas>
+      <div class="empty" id="empty">
+        <strong id="emptyTitle">Conectando ao servidor…</strong>
+        <span id="emptyHint"></span>
+      </div>
+    </div>
+  </main>
+
+  <aside>
+    <h1>iPhone Screen Stream</h1>
+
+    <div class="state"><span class="dot" id="dot"></span><span id="status">Conectando…</span></div>
+
+    <div class="block">
+      <h2>Transmissão</h2>
+      <dl>
+        <dt>Resolução</dt><dd id="res">—</dd>
+        <dt>Quadros/s</dt><dd id="fps">—</dd>
+        <dt>Taxa de dados</dt><dd id="bitrate">—</dd>
+      </dl>
+    </div>
+
+    <div class="block">
+      <h2>Parear o iPhone</h2>
+      <div class="code" id="code">······</div>
+      <p class="small" id="addr">Carregando endereço…</p>
+    </div>
+
+    <button id="fs" disabled>Tela cheia</button>
+  </aside>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const video = $("screen");
+    const stage = $("stage");
+
+    let ws = null;
+    let pc = null;
+    let queue = Promise.resolve();
+    let retry = null;
+    let lastBytes = 0;
+    let lastTime = 0;
+
+    // Caminho H.264 (app iOS): decodificação com WebCodecs, desenho em canvas.
+    const canvas = $("frames");
+    const g = canvas.getContext("2d");
+    let decoder = null;
+    let needKey = true;
+    let lastKeyRequest = 0;
+    const orientByTs = new Map();
+    const frameStats = { frames: 0, bytes: 0, w: 0, h: 0, at: 0 };
+
+    function setState(kind, text) {
+      $("dot").className = "dot " + (kind || "");
+      $("status").textContent = text;
+    }
+
+    function setEmpty(title, hint) {
+      $("emptyTitle").textContent = title;
+      $("emptyHint").textContent = hint || "";
+    }
+
+    function resetMetrics() {
+      $("res").textContent = "—";
+      $("fps").textContent = "—";
+      $("bitrate").textContent = "—";
+      lastBytes = 0;
+      lastTime = 0;
+    }
+
+    function closeDecoder() {
+      if (decoder && decoder.state !== "closed") { try { decoder.close(); } catch {} }
+      decoder = null;
+      needKey = true;
+      orientByTs.clear();
+    }
+
+    function closePeer() {
+      if (pc) { pc.close(); pc = null; }
+      closeDecoder();
+      frameStats.frames = 0; frameStats.bytes = 0; frameStats.at = 0;
+      video.srcObject = null;
+      stage.classList.remove("live");
+      $("fs").disabled = true;
+      resetMetrics();
+    }
+
+    function send(data) {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify(data));
+    }
+
+    async function handleOffer(msg) {
+      closePeer();
+      pc = new RTCPeerConnection({ iceServers: [] }); // rede local: sem STUN
+      pc.ontrack = (e) => {
+        video.srcObject = e.streams[0] || new MediaStream([e.track]);
+        stage.classList.add("live");
+        $("fs").disabled = false;
+        setState("ok", "Recebendo transmissão");
+      };
+      pc.onicecandidate = (e) => {
+        if (e.candidate) send({ type: "candidate", candidate: e.candidate });
+      };
+      pc.onconnectionstatechange = () => {
+        if (!pc) return;
+        if (["failed", "disconnected"].includes(pc.connectionState)) {
+          setState("bad", "Conexão de vídeo perdida");
+          setEmpty("Conexão de vídeo perdida", "Aguardando nova tentativa da fonte.");
+          stage.classList.remove("live");
+        }
+      };
+      stage.dataset.mode = "video";
+      await pc.setRemoteDescription(msg.offer);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      send({ type: "answer", answer: pc.localDescription });
+    }
+
+    function requestKeyframe() {
+      const now = Date.now();
+      if (now - lastKeyRequest < 1000) return;
+      lastKeyRequest = now;
+      send({ type: "keyframe" });
+    }
+
+    function initDecoder() {
+      decoder = new VideoDecoder({
+        output: drawFrame,
+        error: (e) => {
+          console.error("Decoder:", e);
+          closeDecoder();
+          requestKeyframe();
+        },
+      });
+      decoder.configure({
+        codec: "avc1.640033", // H.264 High, nível 5.1 (Annex B, SPS/PPS em cada keyframe)
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+    }
+
+    function drawFrame(frame) {
+      const o = orientByTs.get(frame.timestamp) || 1;
+      orientByTs.delete(frame.timestamp);
+      const w = frame.displayWidth, h = frame.displayHeight;
+      const rotated = o === 6 || o === 8;
+      const cw = rotated ? h : w, ch = rotated ? w : h;
+      if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+      g.save();
+      if (o === 3) { g.translate(cw, ch); g.rotate(Math.PI); }
+      else if (o === 6) { g.translate(cw, 0); g.rotate(Math.PI / 2); }
+      else if (o === 8) { g.translate(0, ch); g.rotate(-Math.PI / 2); }
+      g.drawImage(frame, 0, 0);
+      g.restore();
+      frame.close();
+      frameStats.frames += 1;
+      frameStats.w = cw; frameStats.h = ch;
+      if (!stage.classList.contains("live")) {
+        stage.classList.add("live");
+        $("fs").disabled = false;
+        setState("ok", "Recebendo transmissão do iPhone");
+      }
+    }
+
+    // Cabeçalho (10 bytes): [0] bit0 = keyframe, [1] orientação EXIF, [2..9] pts (float64, µs).
+    function onFrame(buf) {
+      if (typeof VideoDecoder === "undefined") {
+        setState("bad", "Navegador sem suporte a WebCodecs");
+        return;
+      }
+      stage.dataset.mode = "canvas";
+      const dv = new DataView(buf);
+      const key = (dv.getUint8(0) & 1) === 1;
+      const orient = dv.getUint8(1);
+      const pts = dv.getFloat64(2);
+      if (!decoder) initDecoder();
+      if (needKey && !key) { requestKeyframe(); return; }
+      if (decoder.decodeQueueSize > 8 && !key) { needKey = true; requestKeyframe(); return; }
+      needKey = false;
+      orientByTs.set(pts, orient);
+      frameStats.bytes += buf.byteLength;
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: key ? "key" : "delta",
+          timestamp: pts,
+          data: new Uint8Array(buf, 10),
+        }));
+      } catch (e) {
+        console.error(e);
+        closeDecoder();
+        requestKeyframe();
+      }
+    }
+
+    async function handleMessage(msg) {
+      if (msg.type === "peers") {
+        if (!msg.source) {
+          closePeer();
+          setState("wait", "Aguardando o iPhone");
+          setEmpty("Aguardando o iPhone", "Inicie a transmissão no app e informe o código ao lado.");
+        } else if (!pc) {
+          setState("wait", "Fonte conectada, negociando…");
+        }
+      } else if (msg.type === "offer") {
+        await handleOffer(msg);
+      } else if (msg.type === "candidate" && pc) {
+        try { await pc.addIceCandidate(msg.candidate); } catch (e) { console.warn(e); }
+      }
+    }
+
+    function connect() {
+      clearTimeout(retry);
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/?role=viewer`);
+      ws.binaryType = "arraybuffer";
+
+      ws.onopen = () => {
+        setState("wait", "Servidor conectado");
+        setEmpty("Aguardando o iPhone", "Inicie a transmissão no app e informe o código ao lado.");
+      };
+      ws.onmessage = (e) => {
+        if (e.data instanceof ArrayBuffer) { onFrame(e.data); return; }
+        let msg;
+        try { msg = JSON.parse(e.data); } catch { return; }
+        queue = queue.then(() => handleMessage(msg)).catch(console.error);
+      };
+      ws.onclose = () => {
+        closePeer();
+        setState("bad", "Servidor indisponível. Tentando de novo…");
+        setEmpty("Servidor indisponível", "Verifique se o servidor está rodando (node server.js).");
+        retry = setTimeout(connect, 2000);
+      };
+    }
+
+    async function loadInfo() {
+      try {
+        const info = await (await fetch("/api/info")).json();
+        $("code").textContent = info.code;
+        $("addr").textContent = info.addresses.length
+          ? "No app, use " + info.addresses.map((a) => `${a}:${info.port}`).join(" ou ")
+          : "Nenhum endereço de rede encontrado. Conecte o PC ao Wi-Fi ou ao cabo.";
+      } catch {
+        $("addr").textContent = "Abra este painel pelo endereço localhost para ver o código.";
+      }
+    }
+
+    function updateCanvasStats() {
+      const now = performance.now();
+      if (frameStats.at) {
+        const secs = (now - frameStats.at) / 1000;
+        $("fps").textContent = Math.round(frameStats.frames / secs);
+        $("bitrate").textContent = ((frameStats.bytes * 8) / secs / 1e6).toFixed(1) + " Mbps";
+        $("res").textContent = `${frameStats.w}×${frameStats.h}`;
+      }
+      frameStats.at = now; frameStats.frames = 0; frameStats.bytes = 0;
+    }
+
+    async function updateStats() {
+      if (stage.dataset.mode === "canvas") { if (stage.classList.contains("live")) updateCanvasStats(); return; }
+      if (!pc || !stage.classList.contains("live")) return;
+      const report = await pc.getStats();
+      report.forEach((s) => {
+        if (s.type === "inbound-rtp" && s.kind === "video") {
+          if (s.frameWidth) $("res").textContent = `${s.frameWidth}×${s.frameHeight}`;
+          if (s.framesPerSecond != null) $("fps").textContent = Math.round(s.framesPerSecond);
+          if (lastTime) {
+            const secs = (s.timestamp - lastTime) / 1000;
+            const mbps = ((s.bytesReceived - lastBytes) * 8) / secs / 1e6;
+            if (secs > 0) $("bitrate").textContent = mbps.toFixed(1) + " Mbps";
+          }
+          lastBytes = s.bytesReceived;
+          lastTime = s.timestamp;
+        }
+      });
+    }
+
+    $("fs").onclick = () => {
+      const el = stage.dataset.mode === "canvas" ? canvas : video;
+      if (el.requestFullscreen) el.requestFullscreen();
+    };
+    setInterval(updateStats, 1000);
+    loadInfo();
+    connect();
+  </script>
+</body>
+</html>
