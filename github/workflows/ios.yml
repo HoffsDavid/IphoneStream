@@ -1,0 +1,49 @@
+name: Compilar app iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: "Endereço do PC na rede (exemplo: 192.168.1.50:3000)"
+        required: true
+      code:
+        description: "Código de pareamento (6 dígitos, arquivo .pair-code do servidor)"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Gravar endereço e código no app
+        working-directory: ios
+        env:
+          APP_HOST: ${{ inputs.host }}
+          APP_CODE: ${{ inputs.code }}
+        run: |
+          printf 'enum BuildConfig {\n    static let host = "%s"\n    static let code = "%s"\n}\n' "$APP_HOST" "$APP_CODE" > Shared/BuildConfig.swift
+
+      - name: Gerar projeto e compilar (sem assinatura)
+        working-directory: ios
+        run: |
+          xcodegen generate
+          xcodebuild -project iPhoneStream.xcodeproj -scheme iPhoneStream \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Empacotar IPA
+        working-directory: ios
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/iPhoneStream.app Payload/
+          zip -qr iPhoneStream.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iPhoneStream-ipa
+          path: ios/iPhoneStream.ipa
