@@ -107,7 +107,7 @@ final class H264Encoder {
     }
 
     private func handleOutput(_ sb: CMSampleBuffer, orientation: UInt8) {
-        guard CMSampleBufferIsDataReady(sb), let block = CMSampleBufferGetDataBuffer(sb) else { return }
+        guard CMSampleBufferDataIsReady(sb), let block = CMSampleBufferGetDataBuffer(sb) else { return }
 
         var isKey = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
